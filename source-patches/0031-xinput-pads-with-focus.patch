@@ -1,0 +1,135 @@
+diff --git a/crates/mh3u-rt/src/input.rs b/crates/mh3u-rt/src/input.rs
+index f41c988..9e7d76e 100644
+--- a/crates/mh3u-rt/src/input.rs
++++ b/crates/mh3u-rt/src/input.rs
+@@ -376,6 +376,14 @@ pub fn pads_reach_game(focused: bool, background: bool) -> bool {
+     focused || background
+ }
+ 
++/// Whether the pad is read with XInput (its whole state, polled) rather than with gilrs's events. In the background XInput is the
++/// only source that hears pads (when background gamepads are on). With the focus it is used when an XInput pad is connected and
++/// `MH3U_XINPUT_PADS` is not `0`: gilrs's Windows backend was seen to drop and repeat the d-pad's press and release events of
++/// Steam Input's virtual pad, which left a direction held until it was pressed again, while XInput's state cannot get out of step.
++pub fn xinput_reads(focused: bool, background: bool, prefer_xinput: bool, xinput_present: bool) -> bool {
++    if focused { prefer_xinput && xinput_present } else { background }
++}
++
+ fn pads_heard() -> bool {
+     pads_reach_game(FOCUSED.load(Relaxed), BACKGROUND_PADS.load(Relaxed))
+ }
+@@ -711,12 +719,29 @@ pub fn start_gamepads() {
+         // pads are read with XInput instead (`background::Pad`; Xbox-style pads only), and gilrs's events are dropped
+         #[cfg(windows)]
+         let mut xinput = background::Pad::new(layout);
++        // With the focus too, an XInput pad (an Xbox pad, or the virtual one Steam Input, DS4Windows or DSX make) is read with
++        // XInput: see `xinput_reads`. MH3U_XINPUT_PADS=0 goes back to gilrs's events while the window has the focus.
++        #[cfg(windows)]
++        let prefer_xinput = switch_setting(std::env::var("MH3U_XINPUT_PADS").ok().as_deref(), true);
++        #[cfg(windows)]
++        eprintln!(
++            "{}",
++            if prefer_xinput {
++                "xbox-style pads are read with XInput (MH3U_XINPUT_PADS=0 reads them with gilrs while the window has the focus)"
++            } else {
++                "xbox-style pads are read with gilrs while the window has the focus (MH3U_XINPUT_PADS=0)"
++            }
++        );
+         loop {
+             #[cfg(windows)]
+-            if xinput.step(!FOCUSED.load(Relaxed) && BACKGROUND_PADS.load(Relaxed)) {
+-                while gilrs.next_event().is_some() {}
+-                std::thread::sleep(PAD_IDLE);
+-                continue;
++            {
++                let focused = FOCUSED.load(Relaxed);
++                let present = focused && prefer_xinput && xinput.present();
++                if xinput.step(xinput_reads(focused, BACKGROUND_PADS.load(Relaxed), prefer_xinput, present)) {
++                    while gilrs.next_event().is_some() {}
++                    std::thread::sleep(PAD_IDLE);
++                    continue;
++                }
+             }
+             let Some(event) = gilrs.next_event() else {
+                 std::thread::sleep(PAD_IDLE);
+@@ -833,26 +858,14 @@ mod background {
+             }
+         }
+ 
+-        /// Reads the pad when `wanted` (the window in the background with background gamepads on), and says whether it did. Each
+-        /// change between the two sources lets go of what the other held.
+-        pub fn step(&mut self, wanted: bool) -> bool {
+-            if wanted != self.active {
+-                self.active = wanted;
+-                self.held = 0;
+-                INPUT.release_pads();
+-                eprintln!(
+-                    "[gamepad] {}",
+-                    if wanted {
+-                        "window in the background: reading the pad with XInput"
+-                    } else {
+-                        "window focused: back to gilrs"
+-                    }
+-                );
+-            }
+-            if !self.active {
+-                return false;
+-            }
+-            let state = match self.slot.and_then(Self::state) {
++        /// Whether an XInput pad is connected (the slot found before, or a new look through the slots at most once a `RESCAN`).
++        pub fn present(&mut self) -> bool {
++            self.find().is_some()
++        }
++
++        /// The state of the XInput pad, looking for one in the four slots when the last one is gone.
++        fn find(&mut self) -> Option<XINPUT_STATE> {
++            match self.slot.and_then(Self::state) {
+                 Some(s) => Some(s),
+                 None => {
+                     self.slot = None;
+@@ -867,7 +880,25 @@ mod background {
+                     }
+                     self.slot.and_then(Self::state)
+                 }
+-            };
++            }
++        }
++
++        /// Reads the pad when `wanted` (see `xinput_reads`), and says whether it did. Each change between the two sources lets go
++        /// of what the other held.
++        pub fn step(&mut self, wanted: bool) -> bool {
++            if wanted != self.active {
++                self.active = wanted;
++                self.held = 0;
++                INPUT.release_pads();
++                eprintln!(
++                    "[gamepad] {}",
++                    if wanted { "reading the pad with XInput" } else { "reading the pads with gilrs" }
++                );
++            }
++            if !self.active {
++                return false;
++            }
++            let state = self.find();
+             let Some(state) = state else {
+                 if self.held != 0 {
+                     self.held = 0;
+@@ -948,6 +979,19 @@ mod tests {
+         assert!(!pads_reach_game(false, false), "MH3U_BACKGROUND_GAMEPAD=0 without the focus");
+     }
+ 
++    #[test]
++    fn an_xinput_pad_is_read_with_xinput_with_the_focus_unless_turned_off() {
++        // with the focus: XInput when a pad is there and it is not turned off, else gilrs
++        assert!(xinput_reads(true, true, true, true));
++        assert!(xinput_reads(true, false, true, true), "background gamepads off does not matter with the focus");
++        assert!(!xinput_reads(true, true, true, false), "no XInput pad: gilrs (a DualSense, a generic pad)");
++        assert!(!xinput_reads(true, true, false, true), "MH3U_XINPUT_PADS=0: gilrs");
++        // in the background: as before, XInput when background gamepads are on
++        assert!(xinput_reads(false, true, false, false));
++        assert!(xinput_reads(false, true, true, true));
++        assert!(!xinput_reads(false, false, true, true));
++    }
++
+     #[test]
+     fn the_mouse_stick_follows_the_mouse_s_speed_and_falls_back_to_zero_when_it_stops() {
+         let t0 = std::time::Instant::now();
