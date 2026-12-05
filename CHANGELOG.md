@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 Every entry is also published as the notes of its [GitHub Release](../../releases). From 0.9.14 the launcher comes in English and Spanish.
 
+## [Unreleased]
+
+### Fixed
+- **The d-pad no longer gets stuck, and buttons no longer lag, with Steam Input** (a Steam Controller or any pad on Steam's Xbox layout). Xbox-style pads are now read with XInput while you play, as they already were with the window in the background. `MH3U_XINPUT_PADS=0` goes back to the old way.
+
+
 ## [0.9.20] - 2026-11-16
 
 ### Fixed
